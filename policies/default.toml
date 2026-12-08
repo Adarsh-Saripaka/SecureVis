@@ -1,0 +1,68 @@
+[settings]
+prompt_timeout_sec = 15
+default_action = "ASK"
+default_risk = "MEDIUM"
+default_reason = "Unclassified path access; verify before allowing."
+
+# --- HARD GUARDRAILS (AUTO_DENY) ---
+[[rules]]
+pattern = "/etc/shadow"
+action = "AUTO_DENY"
+risk = "HIGH"
+reason = "Contains hashed system passwords; never allow untrusted access."
+
+[[rules]]
+pattern = "*/.ssh/*"
+action = "AUTO_DENY"
+risk = "HIGH"
+reason = "SSH private keys and config; high credential-theft risk."
+
+[[rules]]
+pattern = "*/.git-credentials"
+action = "AUTO_DENY"
+risk = "HIGH"
+reason = "Plaintext Git token store; high exfiltration risk."
+
+[[rules]]
+pattern = "*/.env*"
+action = "AUTO_DENY"
+risk = "HIGH"
+reason = "Environment files often contain secrets and API keys."
+
+# --- RUNTIME NOISE (AUTO_ALLOW) ---
+[[rules]]
+pattern = "/lib/*"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "Standard runtime shared library."
+
+[[rules]]
+pattern = "/usr/lib/*"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "Standard system library."
+
+[[rules]]
+pattern = "/etc/ld.so.*"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "Dynamic linker cache/config."
+
+[[rules]]
+pattern = "/proc/self/*"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "Process reading its own kernel metadata."
+
+# --- HUMAN-IN-THE-LOOP (ASK) ---
+[[rules]]
+pattern = "/etc/passwd"
+action = "ASK"
+risk = "HIGH"
+reason = "Enumerates local user accounts; common reconnaissance target."
+
+[[rules]]
+pattern = "/home/*"
+action = "ASK"
+risk = "MEDIUM"
+reason = "Access to user home directory; verify target file before allowing."
