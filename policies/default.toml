@@ -46,13 +46,43 @@ reason = "Standard system library."
 pattern = "/etc/ld.so.*"
 action = "AUTO_ALLOW"
 risk = "LOW"
-reason = "Dynamic linker cache/config."
+reason = "Dynamic linker cache and configuration."
 
 [[rules]]
 pattern = "/proc/self/*"
 action = "AUTO_ALLOW"
 risk = "LOW"
 reason = "Process reading its own kernel metadata."
+
+[[rules]]
+pattern = "/usr/share/*"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "System locale, timezone, and read-only shared data."
+
+[[rules]]
+pattern = "/etc/localtime"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "System timezone configuration."
+
+[[rules]]
+pattern = "/etc/nsswitch.conf"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "System name-service lookup configuration."
+
+[[rules]]
+pattern = "/dev/null"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "Standard null device."
+
+[[rules]]
+pattern = "/dev/urandom"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "Standard kernel random number source."
 
 # --- HUMAN-IN-THE-LOOP (ASK) ---
 [[rules]]

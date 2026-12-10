@@ -1,30 +1,103 @@
+import errno
 import os
 import socket
 import seccomp
+from core.ipc import send_fd, recv_fd
 
-from ipc import send_fd,recv_fd
+NOTIFY_SYSCALLS=(
+	"execve",
+	"open",
+	"openat",
+	"creat",
+	"unlink",
+	"unlinkat",
+	"rmdir",
+	"rename",
+	"renameat",
+	"chmod",
+	"fchmodat",
+)
 
-def launch_sandboxed(target_cmd: list[str])->tuple[int,int]:
+HARD_DENY_SYSCALLS = (
+	"memfd_create",
+	"ptrace",
+	"process_vm_writev",
+	"process_vm_readv",
+	"execveat",
+	"openat2",
+	"renameat2",
+	"init_module",
+	"finit_module",
+	"delete_module",
+	"kexec_load",
+	"bpf",
+	"unshare",
+	"setns",
+	"chroot",
+	"mount",
+	"umount2",
+	"pivot_root",
+	"capset",
+)
+
+
+NETWORK_SYSCALLS = (
+	"socket",
+	"connect",
+	"bind",
+	"listen",
+	"accept",
+	"accept4",
+	"sendto",
+	"sendmsg",
+	"recvfrom",
+	"recvmsg",
+)
+
+def launch_sandboxed(target_cmd: list[str], offline: bool=False)->tuple[int,int]:
 	parent_sock,child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
 	pid = os.fork()
+
 	if(pid==0):
 		parent_sock.close()
 		f=seccomp.SyscallFilter(defaction=seccomp.ALLOW)
-		openat_rule=f.add_rule(seccomp.NOTIFY,"openat")
+
+		for sc in HARD_DENY_SYSCALLS:
+			try:
+				f.add_rule(seccomp.ERRNO(errno.EPERM),sc)
+			except(ValueError,OSError):
+				pass
+
+		if offline:
+			for sc in NETWORK_SYSCALLS:
+				try:
+					f.add_rule(seccomp.ERRNO(errno.PERM),sc)
+				except(ValueError,OSError):
+					pass
+
+		for sc in NOTIFY_SYSCALLS:
+			try:
+				f.add_rule(seccomp.NOTIFY,sc)
+			except (ValueError, OSError):
+				print("[WARN] could not trap ",sc,": ",e)
+
 		f.load()
-		notify_fd=f.get_notify_fd()
+
+		try:
+			notify_fd = f.get_notify_fd()
+		except AttributeError:
+			notify_fd = f.get_notify_fd()
+
+
 		send_fd(child_sock,notify_fd)
 		os.close(notify_fd)
 		child_sock.close()
-		os.execvp(target_cmd[0],target_cmd)
+		try:
+			os.execvp(target_cmd[0],target_cmd)
+		except OSError:
+			os._exit(127)
 	else:
 		child_sock.close()
 		notify_fd=recv_fd(parent_sock)
 		parent_sock.close()
 		return (pid, notify_fd)
-
-if __name__=="__main__":
-	child_pid,notify_fd = launch_sandboxed(["cat","/etc/passwd"])
-	print(child_pid)
-	print(notify_fd)
-	os.waitpid(child_pid,0)

@@ -2,7 +2,7 @@ import ctypes
 import fcntl
 import errno
 import os
-from launcher import launch_sandboxed
+from core.launcher import launch_sandboxed
 
 SECCOMP_IOCTL_NOTIF_RECV = 0xC0502100
 SECCOMP_IOCTL_NOTIF_SEND = 0xC0182101
