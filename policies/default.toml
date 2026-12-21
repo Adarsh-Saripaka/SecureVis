@@ -29,6 +29,17 @@ action = "AUTO_DENY"
 risk = "HIGH"
 reason = "Environment files often contain secrets and API keys."
 
+[[rules]]
+pattern = "/proc/self/mem"
+action = "AUTO_DENY"
+risk = "HIGH"
+reason = "Direct process memory access; common self-injection or unpacking primitive."
+
+[[rules]]
+pattern = "/proc/*/mem"
+action = "AUTO_DENY"
+risk = "HIGH"
+reason = "Direct memory access to another process; injection/inspection risk."
 # --- RUNTIME NOISE (AUTO_ALLOW) ---
 [[rules]]
 pattern = "/lib/*"

@@ -37,11 +37,16 @@ SYSCALL_MAP: dict[int, tuple[str, int]] = {
 
 def timed_input(prompt: str, timeout_sec: int) -> str | None:
     """Read a line from stdin with a fail-closed timeout."""
+    if not sys.stdin or sys.stdin.closed:
+    	return None
     sys.stdout.write(prompt)
     sys.stdout.flush()
     ready, _, _ = select.select([sys.stdin], [], [], timeout_sec)
     if ready:
-        return sys.stdin.readline().strip()
+        line = sys.stdin.readline()
+	if line == "":
+		return None
+	return line.strip()
     sys.stdout.write(f"\n[TIMEOUT] No response within {timeout_sec}s -> AUTO-DENY.\n")
     sys.stdout.flush()
     return None
@@ -77,8 +82,8 @@ def prompt_analyst(
     if choice is None:
         return False, False, "TIMEOUT_DENY", "Auto-denied due to prompt timeout"
 
-    note = input("Analyst note (optional, Enter to skip): ").strip()
-
+    note_raw = input("Analyst note (optional, Enter to skip): ",timeout_sec)
+    note = note_raw if note_raw is not None else ""
     if choice == "a":
         return True, False, "ALLOW", note
     if choice == "A":
@@ -88,21 +93,28 @@ def prompt_analyst(
     if choice == "D":
         return False, True, "DENY", note
     if choice == "t":
-        cg.tarpit()
-        logger.log_containment(pid, "TARPIT", "1% CPU quota applied", note)
-        print(f"[CONTAINMENT] PID {pid} tarpitted to 1% CPU.")
-        return True, False, "TARPIT_ALLOW", note
+	try:
+            cg.tarpit()
+            logger.log_containment(pid, "TARPIT", "1% CPU quota applied (verified)", note)
+            print(f"[CONTAINMENT] PID {pid} tarpitted to 1% CPU (verified).")
+            return True, False, "TARPIT_ALLOW", note
+        except (OSError, RuntimeError) as e:
+            logger.log_containment(pid, "TARPIT_FAILED", str(e), note)
+            print(f"[ERROR] Tarpit failed for PID {pid}: {e} -> denying syscall.")
+            return False, False, "TARPIT_FAIL_DENY", note
     if choice == "f":
-        cg.freeze()
-        logger.log_containment(pid, "FREEZE", "0% CPU suspension applied", note)
-        print(f"[CONTAINMENT] PID {pid} FROZEN (0% CPU). Inspect /proc/{pid}/ now.")
-        input("Press Enter to THAW and DENY the syscall...")
-        cg.thaw()
-        logger.log_containment(pid, "THAW", "Process resumed", note)
-        return False, False, "FREEZE_DENY", note
-
-    print("[INFO] Unrecognized choice -> failing closed (DENY).")
-    return False, False, "DENY", note
+	try:
+            cg.freeze()
+            logger.log_containment(pid, "FREEZE", "0% CPU suspension applied (verified)", note)
+            print(f"[CONTAINMENT] PID {pid} FROZEN (0% CPU). Inspect /proc/{pid}/ now.")
+            input("Press Enter to THAW and DENY the syscall...")
+            cg.thaw()
+            logger.log_containment(pid, "THAW", "Process resumed (verified)", note)
+            return False, False, "FREEZE_DENY", note
+        except (OSError, RuntimeError) as e:
+            logger.log_containment(pid, "FREEZE_FAILED", str(e), note)
+            print(f"[ERROR] Freeze failed for PID {pid}: {e} -> denying syscall.")
+            return False, False, "FREEZE_FAIL_DENY", note
 
 
 def run_securevis(

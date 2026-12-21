@@ -71,14 +71,14 @@ def launch_sandboxed(target_cmd: list[str], offline: bool=False)->tuple[int,int]
 		if offline:
 			for sc in NETWORK_SYSCALLS:
 				try:
-					f.add_rule(seccomp.ERRNO(errno.PERM),sc)
+					f.add_rule(seccomp.ERRNO(errno.EPERM),sc)
 				except(ValueError,OSError):
-					pass
+					print("[WARN] could not block ",sc,":"," ",e)
 
 		for sc in NOTIFY_SYSCALLS:
 			try:
 				f.add_rule(seccomp.NOTIFY,sc)
-			except (ValueError, OSError):
+			except (ValueError, OSError) as e:
 				print("[WARN] could not trap ",sc,": ",e)
 
 		f.load()
