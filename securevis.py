@@ -20,18 +20,18 @@ from forensics.logger import ForensicLogger
 from policies.engine import PolicyEngine
 
 # x86_64 Linux syscall number -> (name, path_argument_index)
-SYSCALL_MAP: dict[int, tuple[str, int]] = {
-    2: ("open", 0),
-    59: ("execve", 0),
-    82: ("rename", 0),
-    84: ("rmdir", 0),
-    85: ("creat", 0),
-    87: ("unlink", 0),
-    90: ("chmod", 0),
-    257: ("openat", 1),
-    263: ("unlinkat", 1),
-    264: ("renameat", 1),
-    268: ("fchmodat", 1),
+SYSCALL_MAP: dict[int, tuple[str,tuple[int, ...]]] = {
+    2: ("open", (0,)),
+    59: ("execve",(0,)),
+    82: ("rename", (0,1)),
+    84: ("rmdir", (0,)),
+    85: ("creat", (0,)),
+    87: ("unlink", (0,)),
+    90: ("chmod", (0,)),
+    257: ("openat",(1,)),
+    263: ("unlinkat", (1,)),
+    264: ("renameat", (1,3)),
+    268: ("fchmodat", (1,)),
 }
 
 
