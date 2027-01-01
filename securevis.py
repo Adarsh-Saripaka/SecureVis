@@ -35,7 +35,7 @@ SYSCALL_MAP: dict[int, tuple[str, int]] = {
 }
 
 
-def timed_input(prompt: str, timeout_sec: int) -> str | None:
+def timed_input(prompt: str, timeout_sec: int, timeout_msg: str | None = None) -> str | None:
     """Read a line from stdin with a fail-closed timeout."""
     if not sys.stdin or sys.stdin.closed:
         return None
@@ -47,10 +47,12 @@ def timed_input(prompt: str, timeout_sec: int) -> str | None:
         if line == "":
             return None
         return line.strip()
-    sys.stdout.write(f"\n[TIMEOUT] No response within {timeout_sec}s -> AUTO-DENY.\n")
+    msg = timeout_msg or f"No response within {timeout_sec}s -> AUTO_DENY."
+    sys.stdout.write(f"\n[TIMEOUT] {msg}\n")
     sys.stdout.flush()
     return None
 
+VALID_CHOICES = {"a","A","d","D","t","f"}
 
 def prompt_analyst(
     pid: int,
@@ -77,14 +79,14 @@ def prompt_analyst(
     print("  [t] Tarpit (1% CPU) + Allow")
     print("  [f] Freeze (0% CPU) to inspect, then Thaw & Deny")
     print("=" * 64)
-
-    choice = timed_input(f"Verdict ({timeout_sec}s timeout -> Deny): ", timeout_sec)
-    if choice is None:
-        return False, False, "TIMEOUT_DENY", "Auto-denied due to prompt timeout"
-
-    note_raw = timed_input("Analyst note (optional, Enter to skip): ", timeout_sec)
-    note = note_raw if note_raw is not None else ""
-
+    while True:
+    	choice = timed_input(f"Verdict ({timeout_sec}s timeout -> Deny): ", timeout_sec)
+    	if choice is None:
+        	return False, False, "TIMEOUT_DENY", "Auto-denied due to prompt timeout"
+	if choice in VALID_CHOICES:
+		break
+	print(f"[INFO] Invalid choice {choice!r}." "Enter one of: a, A, d, D, t, f")
+    note = ( timed_input("Analyst note (Optional, Enter to skip): ", timeout_sec, timeout_msg=f"No note within {timeout_sec}s -> skipping note.") or "")
     if choice == "a":
         return True, False, "ALLOW", note
     if choice == "A":
