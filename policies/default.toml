@@ -40,6 +40,7 @@ pattern = "/proc/*/mem"
 action = "AUTO_DENY"
 risk = "HIGH"
 reason = "Direct memory access to another process; injection/inspection risk."
+
 # --- RUNTIME NOISE (AUTO_ALLOW) ---
 [[rules]]
 pattern = "/lib/*"
@@ -60,10 +61,28 @@ risk = "LOW"
 reason = "Dynamic linker cache and configuration."
 
 [[rules]]
-pattern = "/proc/self/*"
+pattern = "/proc/*/maps"
 action = "AUTO_ALLOW"
 risk = "LOW"
-reason = "Process reading its own kernel metadata."
+reason = "Process memory map metadata."
+
+[[rules]]
+pattern = "/proc/*/status"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "Process status metadata."
+
+[[rules]]
+pattern = "/proc/*/stat"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "Process scheduler metadata."
+
+[[rules]]
+pattern = "/proc/*/cmdline"
+action = "AUTO_ALLOW"
+risk = "LOW"
+reason = "Process command line metadata."
 
 [[rules]]
 pattern = "/usr/share/*"

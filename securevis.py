@@ -1,4 +1,5 @@
 import argparse
+import ctypes
 import errno
 import fcntl
 import os
@@ -19,24 +20,86 @@ from core.supervisor import (
 from forensics.logger import ForensicLogger
 from policies.engine import PolicyEngine
 
-# x86_64 Linux syscall number -> (name, path_argument_index)
-SYSCALL_MAP: dict[int, tuple[str,tuple[int, ...]]] = {
-    2: ("open", (0,)),
-    59: ("execve",(0,)),
-    82: ("rename", (0,1)),
-    84: ("rmdir", (0,)),
-    85: ("creat", (0,)),
-    87: ("unlink", (0,)),
-    90: ("chmod", (0,)),
-    257: ("openat",(1,)),
-    263: ("unlinkat", (1,)),
-    264: ("renameat", (1,3)),
-    268: ("fchmodat", (1,)),
+AT_FDCWD = -100
+
+# x86_64 Linux syscall number -> (name, ((dirfd_arg_idx | None, path_arg_idx), ...), follow_last_symlink)
+SYSCALL_MAP: dict[int, tuple[str, tuple[tuple[int | None, int], ...], bool]] = {
+    2: ("open", ((None, 0),), True),
+    59: ("execve", ((None, 0),), True),
+    82: ("rename", ((None, 0), (None, 1)), False),
+    84: ("rmdir", ((None, 0),), False),
+    85: ("creat", ((None, 0),), True),
+    87: ("unlink", ((None, 0),), False),
+    90: ("chmod", ((None, 0),), True),
+    257: ("openat", ((0, 1),), True),
+    263: ("unlinkat", ((0, 1),), False),
+    264: ("renameat", ((0, 1), (2, 3)), False),
+    268: ("fchmodat", ((0, 1),), True),
 }
 
+VALID_CHOICES = {"a", "A", "d", "D", "t", "f"}
 
-def timed_input(prompt: str, timeout_sec: int, timeout_msg: str | None = None) -> str | None:
-    """Read a line from stdin with a fail-closed timeout."""
+
+def _rewrite_proc_self(pid: int, path: str) -> str:
+    if path == "/proc/self":
+        return f"/proc/{pid}"
+    if path.startswith("/proc/self/"):
+        return f"/proc/{pid}/" + path[len("/proc/self/"):]
+    return path
+
+
+def _resolve_with_proc_self(pid: int, path: str, max_passes: int = 4) -> str:
+    current = path
+    for _ in range(max_passes):
+        rewritten = _rewrite_proc_self(pid, current)
+        resolved = os.path.realpath(rewritten)
+        if resolved == current or (
+            not resolved.startswith("/proc/self/") and resolved != "/proc/self"
+        ):
+            return resolved
+        current = resolved
+    return os.path.realpath(_rewrite_proc_self(pid, current))
+
+
+def resolve_path(
+    pid: int,
+    raw_dirfd: int | None,
+    raw: str,
+    follow_last: bool = True,
+) -> str:
+    if not raw or raw == "<unreadable>":
+        return raw
+
+    path = raw
+    if not path.startswith("/"):
+        dirfd = AT_FDCWD if raw_dirfd is None else ctypes.c_int(raw_dirfd).value
+        link = "cwd" if dirfd == AT_FDCWD else f"fd/{dirfd}"
+        try:
+            base = os.readlink(f"/proc/{pid}/{link}")
+        except OSError:
+            return "<unreadable>"
+        path = os.path.join(base, path)
+
+    path = _rewrite_proc_self(pid, path)
+
+    if follow_last:
+        return _resolve_with_proc_self(pid, path)
+
+    stripped = path.rstrip("/")
+    if not stripped:
+        return "/"
+    parent, leaf = os.path.split(stripped)
+    if leaf in ("", ".", ".."):
+        return _resolve_with_proc_self(pid, path)
+    resolved_parent = _resolve_with_proc_self(pid, parent or "/")
+    return os.path.join(resolved_parent, leaf)
+
+
+def timed_input(
+    prompt: str,
+    timeout_sec: int,
+    timeout_msg: str | None = None,
+) -> str | None:
     if not sys.stdin or sys.stdin.closed:
         return None
     sys.stdout.write(prompt)
@@ -47,12 +110,11 @@ def timed_input(prompt: str, timeout_sec: int, timeout_msg: str | None = None) -
         if line == "":
             return None
         return line.strip()
-    msg = timeout_msg or f"No response within {timeout_sec}s -> AUTO_DENY."
+    msg = timeout_msg or f"No response within {timeout_sec}s -> AUTO-DENY."
     sys.stdout.write(f"\n[TIMEOUT] {msg}\n")
     sys.stdout.flush()
     return None
 
-VALID_CHOICES = {"a","A","d","D","t","f"}
 
 def prompt_analyst(
     pid: int,
@@ -64,10 +126,6 @@ def prompt_analyst(
     cg: CgroupManager,
     logger: ForensicLogger,
 ) -> tuple[bool, bool, str, str]:
-    """
-    Prompt the analyst for a verdict.
-    Returns: (allow, remember, verdict_label, analyst_note)
-    """
     print("\n" + "=" * 64)
     print(f"[ALERT] Syscall : {syscall} (PID {pid})")
     print(f"        Path    : {path}")
@@ -79,14 +137,27 @@ def prompt_analyst(
     print("  [t] Tarpit (1% CPU) + Allow")
     print("  [f] Freeze (0% CPU) to inspect, then Thaw & Deny")
     print("=" * 64)
+
     while True:
-    	choice = timed_input(f"Verdict ({timeout_sec}s timeout -> Deny): ", timeout_sec)
-    	if choice is None:
-        	return False, False, "TIMEOUT_DENY", "Auto-denied due to prompt timeout"
-	if choice in VALID_CHOICES:
-		break
-	print(f"[INFO] Invalid choice {choice!r}." "Enter one of: a, A, d, D, t, f")
-    note = ( timed_input("Analyst note (Optional, Enter to skip): ", timeout_sec, timeout_msg=f"No note within {timeout_sec}s -> skipping note.") or "")
+        choice = timed_input(f"Verdict ({timeout_sec}s timeout -> Deny): ", timeout_sec)
+        if choice is None:
+            return False, False, "TIMEOUT_DENY", "Auto-denied due to prompt timeout"
+        if choice in VALID_CHOICES:
+            break
+        print(
+            f"[INFO] Invalid choice {choice!r}. "
+            "Enter one of: a, A, d, D, t, f."
+        )
+
+    note = (
+        timed_input(
+            "Analyst note (optional, Enter to skip): ",
+            timeout_sec,
+            timeout_msg=f"No note within {timeout_sec}s -> skipping note.",
+        )
+        or ""
+    )
+
     if choice == "a":
         return True, False, "ALLOW", note
     if choice == "A":
@@ -123,8 +194,7 @@ def prompt_analyst(
             print(f"[ERROR] Freeze failed for PID {pid}: {e} -> denying syscall.")
             return False, False, "FREEZE_FAIL_DENY", note
 
-    print("[INFO] Unrecognized choice -> failing closed (DENY).")
-    return False, False, "DENY", note
+    return False, False, "INVALID_DENY", note
 
 
 def run_securevis(
@@ -184,59 +254,85 @@ def run_securevis(
                     break
                 raise
 
-            syscall_name, arg_idx = SYSCALL_MAP.get(
-                req.data.nr, (f"syscall_{req.data.nr}", 1)
+            syscall_name, arg_specs, follow_last = SYSCALL_MAP.get(
+                req.data.nr, (f"syscall_{req.data.nr}", ((0, 1),), True)
             )
-            path = read_process_string(req.pid, req.data.args[arg_idx])
-            decision = policy.evaluate(req.pid, path)
+            resolved_paths: list[str] = []
+            for dirfd_idx, path_idx in arg_specs:
+                raw_path = read_process_string(req.pid, req.data.args[path_idx])
+                raw_dirfd = req.data.args[dirfd_idx] if dirfd_idx is not None else None
+                resolved_paths.append(
+                    resolve_path(req.pid, raw_dirfd, raw_path, follow_last=follow_last)
+                )
+
+            decisions = [(p, policy.evaluate(req.pid, p)) for p in resolved_paths]
+            display_path = " -> ".join(resolved_paths)
 
             allow = False
             verdict = "DENY"
             note = ""
+            primary_decision = decisions[0][1]
 
             if (
                 not initial_exec_done
                 and syscall_name == "execve"
-                and (path == target_cmd[0] or os.path.realpath(path) == target_realpath)
+                and resolved_paths[0] == target_realpath
             ):
                 initial_exec_done = True
                 allow = True
                 verdict = "AUTO_ALLOW"
-            elif decision.action == "AUTO_ALLOW":
-                allow = True
-                verdict = "AUTO_ALLOW"
-            elif decision.action == "AUTO_DENY":
+            elif any(d.action == "AUTO_DENY" for _, d in decisions):
+                denied_path, primary_decision = next(
+                    (p, d) for p, d in decisions if d.action == "AUTO_DENY"
+                )
                 allow = False
                 verdict = "AUTO_DENY"
                 print(
-                    f"[AUTO_DENY] {syscall_name}({path}) | "
-                    f"Risk: {decision.risk} | {decision.reason}"
+                    f"[AUTO_DENY] {syscall_name}({display_path}) | "
+                    f"Blocked path: {denied_path} | "
+                    f"Risk: {primary_decision.risk} | {primary_decision.reason}"
                 )
+            elif all(d.action == "AUTO_ALLOW" for _, d in decisions):
+                allow = True
+                verdict = "AUTO_ALLOW"
             else:
-                allow, remember, verdict, note = prompt_analyst(
-                    pid=req.pid,
-                    syscall=syscall_name,
-                    path=path,
-                    risk=decision.risk,
-                    reason=decision.reason,
-                    timeout_sec=policy.prompt_timeout_sec,
-                    cg=cg,
-                    logger=logger,
-                )
-                if remember or verdict == "TIMEOUT_DENY":
-                    cached_action = "AUTO_ALLOW" if allow else "AUTO_DENY"
-                    policy.remember(
-                        req.pid, path, cached_action, decision.risk, decision.reason
+                allow = True
+                verdict = "AUTO_ALLOW"
+                notes: list[str] = []
+                for p, d in decisions:
+                    if d.action != "ASK":
+                        continue
+                    primary_decision = d
+                    p_allow, p_remember, p_verdict, p_note = prompt_analyst(
+                        pid=req.pid,
+                        syscall=syscall_name,
+                        path=f"{display_path} (checking: {p})",
+                        risk=d.risk,
+                        reason=d.reason,
+                        timeout_sec=policy.prompt_timeout_sec,
+                        cg=cg,
+                        logger=logger,
                     )
+                    if p_note:
+                        notes.append(p_note)
+                    if p_remember or p_verdict == "TIMEOUT_DENY":
+                        cached_action = "AUTO_ALLOW" if p_allow else "AUTO_DENY"
+                        policy.remember(req.pid, p, cached_action, d.risk, d.reason)
+                    if not p_allow:
+                        allow = False
+                        verdict = p_verdict
+                        break
+                    verdict = p_verdict
+                note = " | ".join(notes)
 
             logger.log_syscall(
                 pid=req.pid,
                 syscall=syscall_name,
-                path=path,
-                policy_action=decision.action,
-                risk=decision.risk,
+                path=display_path,
+                policy_action=primary_decision.action,
+                risk=primary_decision.risk,
                 verdict=verdict,
-                reason=decision.reason,
+                reason=primary_decision.reason,
                 analyst_note=note,
             )
 
