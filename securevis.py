@@ -21,26 +21,40 @@ from forensics.logger import ForensicLogger
 from policies.engine import PolicyEngine
 
 AT_FDCWD = -100
-
-# x86_64 Linux syscall number -> (name, ((dirfd_arg_idx | None, path_arg_idx), ...), follow_last_symlink)
-SYSCALL_MAP: dict[int, tuple[str, tuple[tuple[int | None, int], ...], bool]] = {
-    2: ("open", ((None, 0),), True),
-    59: ("execve", ((None, 0),), True),
-    82: ("rename", ((None, 0), (None, 1)), False),
-    84: ("rmdir", ((None, 0),), False),
-    85: ("creat", ((None, 0),), True),
-    87: ("unlink", ((None, 0),), False),
-    90: ("chmod", ((None, 0),), True),
-    257: ("openat", ((0, 1),), True),
-    263: ("unlinkat", ((0, 1),), False),
-    264: ("renameat", ((0, 1), (2, 3)), False),
-    268: ("fchmodat", ((0, 1),), True),
-}
-
+WRITE_OPEN_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC
 VALID_CHOICES = {"a", "A", "d", "D", "t", "f"}
 
 
+def classify_open_flags(raw_flags: int) -> str:
+    """Return 'write' if any write/create/truncate flag is set, else 'read'."""
+    flags = ctypes.c_int(raw_flags).value
+    if flags & WRITE_OPEN_FLAGS:
+        return "write"
+    return "read"
+
+
+# x86_64 Linux syscall number ->
+#   (name, ((dirfd_arg_idx | None, path_arg_idx, op_or_flag_idx), ...), follow_last_symlink)
+#   If op_or_flag_idx is an int, it is the syscall arg index holding open flags.
+SYSCALL_MAP: dict[
+    int, tuple[str, tuple[tuple[int | None, int, str | int], ...], bool]
+] = {
+    2: ("open", ((None, 0, 1),), True),
+    59: ("execve", ((None, 0, "exec"),), True),
+    82: ("rename", ((None, 0, "delete"), (None, 1, "write")), False),
+    84: ("rmdir", ((None, 0, "delete"),), False),
+    85: ("creat", ((None, 0, "write"),), True),
+    87: ("unlink", ((None, 0, "delete"),), False),
+    90: ("chmod", ((None, 0, "chmod"),), True),
+    257: ("openat", ((0, 1, 2),), True),
+    263: ("unlinkat", ((0, 1, "delete"),), False),
+    264: ("renameat", ((0, 1, "delete"), (2, 3, "write")), False),
+    268: ("fchmodat", ((0, 1, "chmod"),), True),
+}
+
+
 def _rewrite_proc_self(pid: int, path: str) -> str:
+    """Replace leading /proc/self (exact or prefix) with /proc/<pid>."""
     if path == "/proc/self":
         return f"/proc/{pid}"
     if path.startswith("/proc/self/"):
@@ -49,6 +63,10 @@ def _rewrite_proc_self(pid: int, path: str) -> str:
 
 
 def _resolve_with_proc_self(pid: int, path: str, max_passes: int = 4) -> str:
+    """
+    Resolve symlinks and '..' via os.path.realpath(), re-normalizing /proc/self
+    if a symlink target redirects into /proc/self.
+    """
     current = path
     for _ in range(max_passes):
         rewritten = _rewrite_proc_self(pid, current)
@@ -67,6 +85,13 @@ def resolve_path(
     raw: str,
     follow_last: bool = True,
 ) -> str:
+    """
+    Resolve a syscall path relative to dirfd / cwd and normalize traversal,
+    /proc/self, and symlinks before policy evaluation.
+
+    For delete/rename syscalls (follow_last=False), resolve only the parent
+    directory so a trailing symlink itself is not followed.
+    """
     if not raw or raw == "<unreadable>":
         return raw
 
@@ -100,6 +125,7 @@ def timed_input(
     timeout_sec: int,
     timeout_msg: str | None = None,
 ) -> str | None:
+    """Read a line from stdin with a fail-closed timeout and EOF guard."""
     if not sys.stdin or sys.stdin.closed:
         return None
     sys.stdout.write(prompt)
@@ -126,6 +152,10 @@ def prompt_analyst(
     cg: CgroupManager,
     logger: ForensicLogger,
 ) -> tuple[bool, bool, str, str]:
+    """
+    Prompt the analyst for a verdict.
+    Returns: (allow, remember, verdict_label, analyst_note)
+    """
     print("\n" + "=" * 64)
     print(f"[ALERT] Syscall : {syscall} (PID {pid})")
     print(f"        Path    : {path}")
@@ -255,58 +285,66 @@ def run_securevis(
                 raise
 
             syscall_name, arg_specs, follow_last = SYSCALL_MAP.get(
-                req.data.nr, (f"syscall_{req.data.nr}", ((0, 1),), True)
+                req.data.nr, (f"syscall_{req.data.nr}", ((0, 1, "write"),), True)
             )
-            resolved_paths: list[str] = []
-            for dirfd_idx, path_idx in arg_specs:
+            entries: list[tuple[str, str]] = []
+            for dirfd_idx, path_idx, op_spec in arg_specs:
                 raw_path = read_process_string(req.pid, req.data.args[path_idx])
                 raw_dirfd = req.data.args[dirfd_idx] if dirfd_idx is not None else None
-                resolved_paths.append(
-                    resolve_path(req.pid, raw_dirfd, raw_path, follow_last=follow_last)
+                resolved_p = resolve_path(
+                    req.pid, raw_dirfd, raw_path, follow_last=follow_last
                 )
+                op = (
+                    classify_open_flags(req.data.args[op_spec])
+                    if isinstance(op_spec, int)
+                    else op_spec
+                )
+                entries.append((resolved_p, op))
 
-            decisions = [(p, policy.evaluate(req.pid, p)) for p in resolved_paths]
-            display_path = " -> ".join(resolved_paths)
+            decisions = [
+                (p, op, policy.evaluate(req.pid, p, op)) for p, op in entries
+            ]
+            display_path = " -> ".join(f"{p} ({op})" for p, op in entries)
 
             allow = False
             verdict = "DENY"
             note = ""
-            primary_decision = decisions[0][1]
+            primary_decision = decisions[0][2]
 
             if (
                 not initial_exec_done
                 and syscall_name == "execve"
-                and resolved_paths[0] == target_realpath
+                and entries[0][0] == target_realpath
             ):
                 initial_exec_done = True
                 allow = True
                 verdict = "AUTO_ALLOW"
-            elif any(d.action == "AUTO_DENY" for _, d in decisions):
-                denied_path, primary_decision = next(
-                    (p, d) for p, d in decisions if d.action == "AUTO_DENY"
+            elif any(d.action == "AUTO_DENY" for _, _, d in decisions):
+                denied_path, denied_op, primary_decision = next(
+                    (p, op, d) for p, op, d in decisions if d.action == "AUTO_DENY"
                 )
                 allow = False
                 verdict = "AUTO_DENY"
                 print(
                     f"[AUTO_DENY] {syscall_name}({display_path}) | "
-                    f"Blocked path: {denied_path} | "
+                    f"Blocked: {denied_op} {denied_path} | "
                     f"Risk: {primary_decision.risk} | {primary_decision.reason}"
                 )
-            elif all(d.action == "AUTO_ALLOW" for _, d in decisions):
+            elif all(d.action == "AUTO_ALLOW" for _, _, d in decisions):
                 allow = True
                 verdict = "AUTO_ALLOW"
             else:
                 allow = True
                 verdict = "AUTO_ALLOW"
                 notes: list[str] = []
-                for p, d in decisions:
+                for p, op, d in decisions:
                     if d.action != "ASK":
                         continue
                     primary_decision = d
                     p_allow, p_remember, p_verdict, p_note = prompt_analyst(
                         pid=req.pid,
-                        syscall=syscall_name,
-                        path=f"{display_path} (checking: {p})",
+                        syscall=f"{syscall_name} [{op}]",
+                        path=f"{display_path} (checking: {op} {p})",
                         risk=d.risk,
                         reason=d.reason,
                         timeout_sec=policy.prompt_timeout_sec,
@@ -315,9 +353,12 @@ def run_securevis(
                     )
                     if p_note:
                         notes.append(p_note)
-                    if p_remember or p_verdict == "TIMEOUT_DENY":
+                    # Only cache explicit analyst choices (A/D) — never cache TIMEOUT_DENY.
+                    if p_remember:
                         cached_action = "AUTO_ALLOW" if p_allow else "AUTO_DENY"
-                        policy.remember(req.pid, p, cached_action, d.risk, d.reason)
+                        policy.remember(
+                            req.pid, p, op, cached_action, d.risk, d.reason
+                        )
                     if not p_allow:
                         allow = False
                         verdict = p_verdict

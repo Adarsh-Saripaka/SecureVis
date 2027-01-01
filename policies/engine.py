@@ -25,16 +25,28 @@ class PolicyEngine:
             "default_reason", "Unclassified path access; verify before allowing."
         )
         self.rules: list[dict] = data.get("rules", [])
-        self._cache: dict[tuple[int, str], PolicyDecision] = {}
+        self._cache: dict[tuple[int, str, str], PolicyDecision] = {}
 
-    def evaluate(self, pid: int, path: str) -> PolicyDecision:
-        cache_key = (pid, path)
+    def _rule_matches_op(self, rule: dict, tier: str, operation: str) -> bool:
+        allowed_ops = rule.get("operations")
+        if allowed_ops is not None:
+            return operation in allowed_ops
+        if tier == "AUTO_ALLOW":
+            return operation == "read"
+        return True
+
+    def evaluate(self, pid: int, path: str, operation: str = "read") -> PolicyDecision:
+        cache_key = (pid, operation, path)
         if cache_key in self._cache:
             return self._cache[cache_key]
 
         for tier in ("AUTO_DENY", "AUTO_ALLOW", "ASK"):
             for rule in self.rules:
-                if rule.get("action") == tier and fnmatch.fnmatch(path, rule["pattern"]):
+                if (
+                    rule.get("action") == tier
+                    and self._rule_matches_op(rule, tier, operation)
+                    and fnmatch.fnmatch(path, rule["pattern"])
+                ):
                     return PolicyDecision(
                         action=rule["action"],
                         risk=rule.get("risk", self.default_risk),
@@ -53,11 +65,12 @@ class PolicyEngine:
         self,
         pid: int,
         path: str,
+        operation: str,
         action: str,
         risk: str = "MEDIUM",
         reason: str = "Remembered user verdict",
     ) -> None:
-        self._cache[(pid, path)] = PolicyDecision(
+        self._cache[(pid, operation, path)] = PolicyDecision(
             action=action,
             risk=risk,
             reason=reason,
@@ -75,23 +88,16 @@ if __name__ == "__main__":
     engine = PolicyEngine("policies/default.toml")
     dummy_pid = 1234
 
-    test_paths = [
-        "/lib/x86_64-linux-gnu/libc.so.6",
-        "/etc/shadow",
-        "/home/adarsh/.git-credentials",
-        "/etc/passwd",
-        "/tmp/unknown.bin",
-    ]
+    assert engine.evaluate(dummy_pid, "/usr/share/doc/foo", "read").action == "AUTO_ALLOW"
+    assert engine.evaluate(dummy_pid, "/usr/share/doc/foo", "delete").action == "ASK"
+    assert engine.evaluate(dummy_pid, "/usr/share/doc/foo", "write").action == "ASK"
+    assert engine.evaluate(dummy_pid, "/etc/shadow", "read").action == "AUTO_DENY"
+    assert engine.evaluate(dummy_pid, "/etc/shadow", "delete").action == "AUTO_DENY"
 
-    print("--- Initial Policy Evaluations ---")
-    for path in test_paths:
-        decision = engine.evaluate(dummy_pid, path)
-        print(f"{path} -> {decision}")
+    engine.remember(dummy_pid, "/etc/passwd", "read", "AUTO_ALLOW")
+    assert engine.evaluate(dummy_pid, "/etc/passwd", "read").cached is True
+    assert engine.evaluate(dummy_pid, "/etc/passwd", "read").action == "AUTO_ALLOW"
+    assert engine.evaluate(dummy_pid, "/etc/passwd", "delete").cached is False
+    assert engine.evaluate(dummy_pid, "/etc/passwd", "delete").action == "ASK"
 
-    print("\n--- Testing Remember & Cache ---")
-    engine.remember(dummy_pid, "/etc/passwd", "AUTO_DENY")
-    cached_decision = engine.evaluate(dummy_pid, "/etc/passwd")
-    print(f"/etc/passwd (re-evaluated) -> {cached_decision}")
-    assert cached_decision.cached is True, "Expected cached=True"
-    assert cached_decision.action == "AUTO_DENY", "Expected action=AUTO_DENY"
-    print("Assertion passed: cached=True confirmed!")
+    print("All S6 and S7 PolicyEngine assertions passed!")
